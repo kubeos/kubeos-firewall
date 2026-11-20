@@ -1,0 +1,315 @@
+#!/bin/sh
+# WHEN   at every boot (kubeos-firewall.service), on every package upgrade (that unit's
+#        ExecStart is started again by dpkg), and by hand:
+#            kubeos-firewall apply       apply the ruleset and arm the 120 s revert
+#            kubeos-firewall confirm     keep what was applied, disarm the revert
+#            kubeos-firewall revert      put the previous rules back now
+#            kubeos-firewall on | off    apply / remove the firewall and its boot unit
+#            kubeos-firewall status      what is in effect, and what has been dropped
+# WHY    A Debian install has no firewall, so every port a component happens to open is open to
+#        the whole network. Measured on a KubeOS node on 2026-11-20: rpcbind on tcp+udp 111,
+#        CoreDNS health/metrics on *:8080 and *:8181, etcd's client API on the node's LAN address.
+#        None of those are anyone's business, and the node is an appliance, not a workstation.
+#
+#        Two constraints shape the design:
+#        1. FORWARD is never touched. It carries pod-to-pod and pod-to-internet traffic; a wrong
+#           FORWARD rule breaks the cluster while the dashboard still loads, and it is the one
+#           mistake that is hard to see (the 2026-11-13 cross-node incident was that class).
+#        2. The node is normally administered over SSH only, so a bad ruleset must not be able to
+#           lock the administrator out. Every apply therefore arms a transient systemd timer that
+#           puts the PREVIOUS ruleset back after CONFIRM_SECONDS unless `confirm` is run. The one
+#           exception is the apply that happens during early boot (see BOOT_GRACE_SECONDS): there
+#           is nobody to confirm, and the firewall has to survive an unattended boot.
+# SAFE   Re-runnable: every apply renders the ruleset from scratch and replaces the table
+#        atomically (`nft -f` applies a file or nothing), and `nft -c -f` validates it first, so a
+#        syntax error can never leave the node half-filtered. A missing node address (very early
+#        boot) falls back to the pod range only, with a warning. Nothing here can brick the
+#        network interfaces: only the INPUT chain of our own table is ever created or deleted.
+set -eu
+
+# BOTH go to stderr: `render` writes the ruleset on stdout, so a log line printed to stdout
+# landed as the FIRST LINE of the ruleset file and nft rejected the whole thing with a syntax
+# error pointing at the line after it (measured on the node, 2026-11-20). Any function that
+# produces data must be able to call log() without corrupting it.
+log() { printf 'kubeos-firewall: %s\n' "$*" >&2; }
+warn() { printf 'kubeos-firewall: WARNING: %s\n' "$*" >&2; }
+die() { printf 'kubeos-firewall: ERROR: %s\n' "$*" >&2; exit 1; }
+
+TABLE=kubeos
+# The shipped template. Replaced by every package upgrade, which is the point: the rules ship.
+TEMPLATE=/etc/kubeos/firewall.nft
+STATE_DIR=/run/kubeos-firewall
+RENDERED=$STATE_DIR/ruleset.nft
+CANDIDATE=$STATE_DIR/ruleset.new.nft
+APPLIED=$STATE_DIR/applied.nft
+PREVIOUS=$STATE_DIR/previous.nft
+REVERT_UNIT=kubeos-firewall-revert
+SELF=/usr/bin/kubeos-firewall
+
+# How long a new ruleset lasts without confirmation. Long enough to test the thing you care about
+# (SSH back in, the dashboard, a pod), short enough that forgetting the confirm does not leave an
+# unreviewed ruleset in place for a week.
+CONFIRM_SECONDS=120
+# Inside this window after boot nobody is there to confirm, so the boot apply does not arm the
+# revert - the firewall must be in effect on an unattended machine.
+BOOT_GRACE_SECONDS=300
+
+# Ports, all in one place so they can be checked against the units that open them.
+SSH_PORT=22
+API_PORT=6443
+KUBELET_PORT=10250
+PROXY_PORT=10256
+METRICS_PORT=10443
+DNS_PORT=53
+ETCD_PORTS=2379-2380
+DASHBOARD_PORT=30443
+CONSOLE_PORT=30444
+NODEPORT_RANGE=30000-32767
+# The native CNI allocates one /24 per node out of this range (10.244.13.0/24, 10.244.16.0/24, ...).
+POD_NET=${KUBEOS_FIREWALL_POD_NET:-10.244.0.0/16}
+
+# The address other machines reach this one on. `ip route get` names the source address the kernel
+# would use, which is the right one on a host with several addresses (a VM with both a NAT and a
+# bridge interface, for example).
+node_ip() {
+    ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1
+}
+
+# The node's own subnet, computed from its address and prefix length. Never wider than /8, so a
+# machine with a /8 - or an address with no prefix at all - cannot turn the firewall into a
+# no-op by accident.
+cluster_net() {
+    ip=$(node_ip)
+    [ -n "$ip" ] || return 1
+    bits=$(ip -4 -o addr show scope global 2>/dev/null |
+        awk -v ip="$ip" '{ split($4, a, "/"); if (a[1] == ip) { print a[2]; exit } }')
+    [ -n "$bits" ] || bits=24
+    printf '%s %s\n' "$ip" "$bits" | awk '{
+        split($1, o, ".")
+        bits = $2 + 0
+        if (bits < 8) bits = 8
+        n = ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4]
+        size = 2 ^ (32 - bits)
+        base = int(n / size) * size
+        printf "%d.%d.%d.%d/%d\n", int(base / 16777216) % 256, int(base / 65536) % 256, int(base / 256) % 256, base % 256, bits
+    }'
+}
+
+uptime_seconds() {
+    cut -d' ' -f1 /proc/uptime 2>/dev/null | cut -d'.' -f1
+}
+
+render() {
+    cluster=$(cluster_net || true)
+    if [ -n "$cluster" ]; then
+        log "cluster network: $cluster (this node's own subnet)"
+    else
+        warn "no global address yet - applying the rules without a cluster network (pod traffic only)"
+        cluster=$POD_NET
+    fi
+    sed -e "s|@@CLUSTER_NET@@|$cluster|g" \
+        -e "s|@@POD_NET@@|$POD_NET|g" \
+        -e "s|@@SSH_PORT@@|$SSH_PORT|g" \
+        -e "s|@@API_PORT@@|$API_PORT|g" \
+        -e "s|@@KUBELET_PORT@@|$KUBELET_PORT|g" \
+        -e "s|@@PROXY_PORT@@|$PROXY_PORT|g" \
+        -e "s|@@METRICS_PORT@@|$METRICS_PORT|g" \
+        -e "s|@@DNS_PORT@@|$DNS_PORT|g" \
+        -e "s|@@ETCD_PORTS@@|$ETCD_PORTS|g" \
+        -e "s|@@DASHBOARD_PORT@@|$DASHBOARD_PORT|g" \
+        -e "s|@@CONSOLE_PORT@@|$CONSOLE_PORT|g" \
+        -e "s|@@NODEPORT_RANGE@@|$NODEPORT_RANGE|g" \
+        "$TEMPLATE"
+}
+
+table_exists() { nft list table inet "$TABLE" >/dev/null 2>&1; }
+
+# What `revert` puts back is the last ruleset THIS TOOL applied, not whatever is in the kernel:
+# a rule somebody inserted by hand is not something a rollback should preserve, and a rollback
+# that re-installs a hand-made hole is worse than no rollback at all.
+save_previous() {
+    install -d -m 0755 "$STATE_DIR"
+    if [ -s "$APPLIED" ]; then
+        cp "$APPLIED" "$PREVIOUS"
+    else
+        : >"$PREVIOUS"
+    fi
+}
+
+# Is the kernel running exactly the ruleset we applied last? Compared against a dump of the live
+# table, so an out-of-band `nft insert` makes the answer "no" and the next apply repairs it.
+live_matches_applied() {
+    [ -f "$APPLIED" ] || return 1
+    table_exists || return 1
+    nft list table inet "$TABLE" >"$STATE_DIR/live.nft" 2>/dev/null || return 1
+    cmp -s "$STATE_DIR/live.nft" "$APPLIED"
+}
+
+# A transient unit cannot be recreated once it is loaded - systemd-run answers "Unit ... was
+# already loaded or has a fragment file" (measured 2026-11-20, the second apply of a session
+# failed to arm the revert and warned instead). So every arm gets its own name under a fixed
+# prefix, and disarming stops everything that matches the prefix.
+revert_units() {
+    systemctl list-units --all --no-legend --plain "${REVERT_UNIT}*" 2>/dev/null | awk '{ print $1 }'
+}
+
+arm_revert() {
+    disarm_revert
+    unit="$REVERT_UNIT-$(date +%Y%m%d%H%M%S)-$$"
+    if systemd-run --quiet --collect \
+        --unit="$unit" \
+        --description="KubeOS firewall: revert to the previous ruleset unless confirmed" \
+        --on-active="${CONFIRM_SECONDS}s" --timer-property=AccuracySec=1s \
+        "$SELF" revert; then
+        log "the previous ruleset is restored in ${CONFIRM_SECONDS}s unless you run: kubeos-firewall confirm"
+    else
+        warn "could not arm the ${CONFIRM_SECONDS}s revert - check the rules by hand before you close this shell"
+    fi
+}
+
+# Only TIMERS are stopped here, never services: when a timer fires, this very script runs as the
+# revert service, and stopping every unit that matched the prefix killed the rollback
+# mid-flight - the bad ruleset stayed in the kernel and the timer disappeared, which looked
+# exactly like a successful revert (measured 2026-11-20 on a deliberately bad ruleset).
+disarm_revert() {
+    for u in $(revert_units); do
+        case $u in
+            *.timer) systemctl stop "$u" >/dev/null 2>&1 || true ;;
+        esac
+        systemctl reset-failed "$u" >/dev/null 2>&1 || true
+    done
+}
+
+cmd_apply() {
+    watch=1
+    quiet=0
+    for arg in "$@"; do
+        case $arg in
+            --no-watch) watch=0 ;;
+            --quiet) quiet=1 ;;
+            *) die "unknown option for apply: $arg" ;;
+        esac
+    done
+    # Early boot: nobody is there to confirm, and an unattended machine must come up protected.
+    up=$(uptime_seconds || echo 0)
+    if [ "$watch" -eq 1 ] && [ "$up" -lt "$BOOT_GRACE_SECONDS" ]; then
+        watch=0
+        [ "$quiet" -eq 1 ] || log "boot apply (uptime ${up}s): not arming the revert, nobody is here to confirm it"
+    fi
+    [ -r "$TEMPLATE" ] || die "$TEMPLATE is missing - reinstall kubeos-firewall"
+
+    install -d -m 0755 "$STATE_DIR"
+    render >"$CANDIDATE"
+    # Applying the same ruleset again is not just wasted work: it would overwrite the saved
+    # PREVIOUS ruleset with the rules that are already in force, so a revert would restore the
+    # change it was supposed to undo. dpkg starts this unit on every upgrade and the postinst
+    # stops and starts it again, so "already in effect" is the normal path, not an edge case.
+    if live_matches_applied && cmp -s "$CANDIDATE" "$RENDERED"; then
+        [ "$quiet" -eq 1 ] || log "the ruleset is already in effect - nothing to change"
+        if [ "$watch" -eq 1 ]; then
+            arm_revert
+        fi
+        return 0
+    fi
+    save_previous
+    mv "$CANDIDATE" "$RENDERED"
+    # `nft -c` parses and resolves the whole file without touching the kernel, so a typo cannot
+    # leave the node half-filtered: the load below either applies everything or nothing.
+    nft -c -f "$RENDERED" || die "the rendered ruleset does not parse ($RENDERED) - nothing was applied"
+    nft -f "$RENDERED" || die "nft refused the ruleset - the previous filtering (if any) is unchanged"
+    table_exists || die "the ruleset loaded but table inet $TABLE does not exist - nothing is filtered"
+    # Remember what we applied as the DUMP the kernel prints, because that is what a later
+    # comparison can match: the rendered template carries comments and macro order that
+    # `nft list table` writes differently.
+    nft list table inet "$TABLE" >"$APPLIED"
+
+    if [ "$quiet" -eq 0 ]; then
+        log "INPUT default-deny is in effect; FORWARD is untouched (pod traffic keeps flowing)"
+        log "allowed: ssh $SSH_PORT, dashboard $DASHBOARD_PORT, console $CONSOLE_PORT, NodePort $NODEPORT_RANGE"
+        log "         from cluster networks: api $API_PORT, kubelet $KUBELET_PORT, kube-proxy $PROXY_PORT, dns $DNS_PORT"
+        log "         loopback only: etcd $ETCD_PORTS, metrics $METRICS_PORT (the API server's own aggregation)"
+        log "         plus loopback, established traffic, ICMP and the pod bridge"
+    fi
+    if [ "$watch" -eq 1 ]; then
+        arm_revert
+    fi
+}
+
+cmd_confirm() {
+    disarm_revert
+    log "confirmed - the ruleset in effect stays until the next apply or reboot"
+}
+
+cmd_revert() {
+    # The restore happens FIRST and the timers are disarmed afterwards: if this script is running
+    # because one of those timers fired, disarming first would kill it before it restored
+    # anything. `nft -f` cannot add a table that already exists, so the current one goes first; the
+    # window between the two commands is microseconds and the node has no filtering for that
+    # instant, which is the right trade - the alternative is a node left filtered by a ruleset
+    # nobody can confirm.
+    nft delete table inet "$TABLE" >/dev/null 2>&1 || true
+    if [ -s "$PREVIOUS" ]; then
+        nft -f "$PREVIOUS" || warn "could not restore the previous ruleset - the firewall is now OFF"
+        log "reverted: the ruleset that was in force before the last apply is back"
+    else
+        log "reverted: nothing was filtered before that apply, so the firewall is now off"
+    fi
+    disarm_revert
+    log "when the change is ready: kubeos-firewall apply, then kubeos-firewall confirm"
+}
+
+cmd_off() {
+    disarm_revert
+    if table_exists; then
+        nft delete table inet "$TABLE"
+        log "firewall removed - every listening port is reachable again"
+    else
+        log "the firewall was not in effect"
+    fi
+    systemctl disable kubeos-firewall.service >/dev/null 2>&1 || true
+    log "kubeos-firewall.service is disabled, so a reboot no longer applies it; 'kubeos-firewall on' reverses this"
+}
+
+cmd_on() {
+    # The .wants link shipped in the package is what enables the unit; re-assert it in case
+    # somebody disabled it, then apply right away.
+    systemctl enable kubeos-firewall.service >/dev/null 2>&1 || warn "could not enable kubeos-firewall.service"
+    cmd_apply "$@"
+}
+
+cmd_status() {
+    if ! table_exists; then
+        log "the firewall is NOT in effect (no table inet $TABLE)"
+        return 0
+    fi
+    policy=$(nft list chain inet "$TABLE" input 2>/dev/null | sed -n 's/.*policy \([a-z]*\);.*/\1/p')
+    log "INPUT policy: ${policy:-unknown} (FORWARD untouched)"
+    if [ -e "$STATE_DIR/previous.nft" ]; then
+        log "the previous ruleset is saved in $PREVIOUS for this boot"
+    fi
+    echo "--- the chain as the kernel executes it:"
+    nft list chain inet "$TABLE" input 2>/dev/null | sed 's/^/    /'
+    # `nft list chain` prints the counters inline ("counter packets 12 bytes 720 comment ..."),
+    # so the drop counter is the last one in the printed chain.
+    dropped=$(nft list chain inet "$TABLE" input 2>/dev/null |
+        sed -n 's/.*counter packets \([0-9]*\).*/\1/p' | tail -n 1)
+    if [ -n "$dropped" ]; then
+        log "packets dropped since the last apply: $dropped"
+    else
+        log "the drop rule has no counter yet (nothing has matched it)"
+    fi
+    return 0
+}
+
+case "${1:-status}" in
+    apply) shift; cmd_apply "$@" ;;
+    confirm) cmd_confirm ;;
+    revert) cmd_revert ;;
+    on) shift; cmd_on "$@" ;;
+    off) cmd_off ;;
+    status) cmd_status ;;
+    -h | --help | help)
+        sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+        ;;
+    *) die "unknown command: $1 (try: apply, confirm, revert, on, off, status)" ;;
+esac

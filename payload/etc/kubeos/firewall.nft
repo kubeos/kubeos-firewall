@@ -1,0 +1,99 @@
+# KubeOS host firewall - the INPUT chain, and nothing else.
+#
+# WHY ONLY INPUT: the two other hooks carry traffic that is not this machine's own. FORWARD
+# carries pod-to-pod and pod-to-internet packets (the CNI routes them, kube-proxy DNATs the
+# Services), and policy-dropping it breaks the cluster while every page still loads - so it is
+# deliberately left alone. OUTPUT is what the node itself initiates (image pulls, apt, DNS), and
+# filtering it buys nothing an attacker can use.
+#
+# WHY THE POLICY IS drop AND NOT reject: reject answers with an ICMP error, which tells a
+# scanner that something is there and makes an "is the host up?" check succeed where it should
+# not. The counter at the end of the chain exists so `nft list chain inet kubeos input` answers
+# "what has the firewall actually dropped?" without turning on logging.
+#
+# This file is a TEMPLATE. kubeos-firewall renders it into /run/kubeos-firewall/ruleset.nft with
+# the machine's own addresses substituted (@@...@@ tokens), because the cluster network differs
+# per node and a baked-in address would be wrong on the second machine.
+# THE FILE IS AUTHORITATIVE, NOT ADDITIVE. `nft -f` ADDS rules to a chain that already exists,
+# so loading this file a second time would leave the previous rules underneath the new ones and
+# the looser of the two would keep winning - measured 2026-11-20: after two upgrades the chain
+# held 2379-2380 from the first version and the tighter rules from the second, and the node was
+# still reachable on etcd's port. `add` (silent if it exists) then `delete` makes every apply a
+# replace, and it touches ONLY our own table: kube-proxy's tables are never flushed here.
+add table inet kubeos
+delete table inet kubeos
+
+table inet kubeos {
+    # The networks that may reach cluster ports: this node's own subnet (its peers and, in a
+    # single-node install, itself over the LAN address) and the pod range the CNI allocates from
+    # (10.244.0.0/16 in the native CNI, one /24 per node). A pod on ANOTHER node reaches this
+    # node's CoreDNS over the physical NIC, not over the bridge, so it needs the pod range here.
+    set cluster_nets {
+        type ipv4_addr
+        flags interval
+        elements = { @@CLUSTER_NET@@, @@POD_NET@@ }
+    }
+
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        # Loopback is the machine talking to itself: etcd, the API server's aggregation, the
+        # console, health checks - all of it. Dropping this breaks the control plane instantly.
+        iifname "lo" accept
+
+        # Replies to connections this node opened, and ICMP errors belonging to them.
+        ct state established,related accept
+        ct state invalid drop
+
+        # ICMP is not optional: path-MTU discovery and ICMPv6 neighbour discovery are how IPv4
+        # and IPv6 work at all. Ping is also the first thing an administrator tries.
+        meta l4proto { icmp, ipv6-icmp } accept
+
+        # Pods on this node reach the node's own services (CoreDNS on :53, metrics-server on
+        # :10443) through the bridge, which lands in INPUT. Without this the cluster resolves
+        # nothing the moment the policy turns on - and it is the interface that is matched, not
+        # a CIDR, so a re-join that changes the pod CIDR cannot break it.
+        iifname "cni*" accept
+        iifname "cali*" accept
+        iifname "tunl0" accept
+        iifname "vxlan.calico" accept
+
+        # Cluster ports a PEER machine genuinely needs: 6443 API, 10250 kubelet, 10256 kube-proxy
+        # health, 53 DNS (a pod on another node resolves through this node's CoreDNS).
+        #
+        # Deliberately NOT here, because only this machine uses them: etcd 2379/2380 and the
+        # metrics API 10443. The API server reaches both over loopback, which the first rule of
+        # this chain already allows. Measured 2026-11-20: allowing them "from the cluster
+        # network" meant allowing them from the office LAN, because in a single-node install the
+        # cluster network IS the LAN - etcd's client port and the metrics endpoint were still
+        # reachable from a laptop two minutes after the firewall went in. Loopback-only is the
+        # truthful rule; KubeOS has one control plane per cluster, so no peer ever needs them.
+        ip saddr @cluster_nets tcp dport { @@API_PORT@@, @@KUBELET_PORT@@, @@PROXY_PORT@@, @@DNS_PORT@@ } accept
+        ip saddr @cluster_nets udp dport @@DNS_PORT@@ accept
+
+        # The two surfaces meant for people. Allowing them from anywhere is the product decision:
+        # a node is administered from the office LAN, not from a jump host, and the dashboard
+        # carries its own login. Restrict them here if that is not what you want.
+        tcp dport @@SSH_PORT@@ accept
+        tcp dport { @@DASHBOARD_PORT@@, @@CONSOLE_PORT@@ } accept
+
+        # NodePort Services are, by definition, published to the network. ClusterIP traffic never
+        # reaches this chain (it is DNATed to a pod and crosses FORWARD).
+        tcp dport @@NODEPORT_RANGE@@ accept
+
+        # The comment goes AFTER the verdict: nft rejects `counter comment "..." drop`
+        # ("unexpected drop, expecting newline or semicolon", measured 2026-11-20).
+        counter drop comment "kubeos: dropped input"
+    }
+}
+
+# TO OPEN ONE EXTRA PORT, temporarily, without editing this file:
+#     nft insert rule inet kubeos input tcp dport 9000 accept
+# `insert` puts the rule at the HEAD of the chain, which is the only place it can win against
+# the drop at the end; `kubeos-firewall apply` (and every boot) rebuilds the chain, so such a
+# rule lasts until the next apply - which is exactly what a temporary hole should do.
+#
+# To make it permanent, ship it as your own oneshot unit ordered AFTER this one
+# (After=kubeos-firewall.service) that runs the `nft insert rule` line above - do not edit this
+# file: KubeOS replaces it on every upgrade, because a firewall rule that survives an upgrade
+# while nobody remembers adding it is how a hole outlives its reason.

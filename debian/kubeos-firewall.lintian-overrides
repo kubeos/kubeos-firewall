@@ -1,0 +1,5 @@
+# /etc/kubeos/firewall.nft is replaced on upgrade on purpose (KubeOS decision D5: exactly one
+# conffile in the whole distribution, /etc/kubeos/kubeos.conf). A node that kept an old copy of
+# the ruleset would keep running firewall rules the package no longer documents - and an
+# unattended `apt upgrade` cannot answer a conffile prompt at all.
+kubeos-firewall: file-in-etc-not-marked-as-conffile

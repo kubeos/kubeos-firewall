@@ -1,0 +1,28 @@
+Source: kubeos-firewall
+Section: admin
+Priority: optional
+Maintainer: KubeOS <mail@kubeos.in>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://kubeos.in/
+
+Package: kubeos-firewall
+Architecture: all
+Depends: ${misc:Depends}, nftables
+Description: KubeOS host firewall: INPUT default-deny, FORWARD untouched
+ A KubeOS node is a cluster appliance, not a workstation: everything it listens on is either
+ meant for people (22, the dashboard, the console) or meant for the cluster (the API, kubelet,
+ the peer routes, DNS). Anything else - rpcbind, an exporter that defaults to 0.0.0.0, a
+ component's health port - was reachable from the whole network, because a Debian install has
+ no firewall at all (measured on a KubeOS node on 2026-11-20: rpcbind on tcp+udp 111, CoreDNS
+ health and metrics on *:8080 and *:8181, etcd's client API on the node IP).
+ .
+ The ruleset sets exactly one policy: the INPUT chain drops by default. FORWARD is deliberately
+ NOT touched, because it carries pod-to-pod and pod-to-internet traffic and a wrong FORWARD rule
+ breaks the cluster while every page still loads. Pods reach the node's own services (CoreDNS,
+ metrics) through an interface rule on the CNI bridge, so DNS keeps working with the policy on.
+ .
+ Applied at boot by kubeos-firewall.service and by `kubeos-firewall apply`, which arms a
+ 120-second revert unless the administrator confirms with `kubeos-firewall confirm` - an
+ SSH-only machine must not be able to lock itself out.

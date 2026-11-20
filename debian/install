@@ -1,0 +1,4 @@
+payload/usr/bin/*                                       usr/bin/
+payload/etc/kubeos/firewall.nft                         etc/kubeos/
+payload/usr/lib/systemd/system/kubeos-firewall.service  usr/lib/systemd/system/
+payload/usr/lib/systemd/system/multi-user.target.wants/* usr/lib/systemd/system/multi-user.target.wants/

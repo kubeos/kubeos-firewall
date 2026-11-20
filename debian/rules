@@ -1,0 +1,18 @@
+#!/usr/bin/make -f
+%:
+	dh $@
+
+# No conffile: the ruleset is behaviour, and a node that kept an old copy of it after an
+# upgrade would be running firewall rules the package no longer documents (D5: only
+# /etc/kubeos/kubeos.conf is a conffile). Local additions live in /etc/kubeos/firewall.local.nft,
+# which this package never ships and never touches.
+override_dh_installdeb:
+	dh_installdeb
+	: > debian/kubeos-firewall/DEBIAN/conffiles
+
+# --no-enable alone: the shipped .wants link states that this unit is enabled on a fresh install,
+# so enabling again is redundant - but --no-start must never be added, because it also stops the
+# unit during an upgrade and never starts it again (that took the whole control plane down on
+# 2026-11-19). Starting the unit on upgrade is exactly what applies the new ruleset.
+override_dh_installsystemd:
+	dh_installsystemd --no-enable

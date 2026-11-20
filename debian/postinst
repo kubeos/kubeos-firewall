@@ -1,0 +1,39 @@
+#!/bin/sh
+# KubeOS firewall, postinst: make a new ruleset take effect on a running node, and say so.
+#
+# WHY   debhelper starts the unit again on upgrade (override_dh_installsystemd uses --no-enable
+#       only), which is what applies the new ruleset - but the upgrade itself prints nothing, and
+#       a firewall that changed under the administrator's feet without a word is how a "why can I
+#       no longer reach port X" question starts. The ruleset is validated before it is loaded and
+#       the previous one is saved, so `kubeos-firewall revert` is always one command away.
+# SAFE  Re-runnable and never fatal: skipped where systemd is not running (the live-build chroot),
+#       and every failure is a warning, because a package upgrade must not be able to leave a node
+#       without a firewall - or worse, without a network.
+set -e
+
+# debhelper inserts its generated snippets here; it must sit before this script's own exits.
+#DEBHELPER#
+
+case "${1:-}" in
+    configure) : ;;
+    *) exit 0 ;;
+esac
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    # stop + reset-failed before start, because this unit is Type=oneshot with RemainAfterExit=yes:
+    # once it has run it answers "active (exited)", and a bare `start` on an active oneshot does
+    # nothing at all - the new ruleset would sit on disk and never reach the kernel (the same trap
+    # that made the dashboard package change nothing on upgrade, measured 2026-11-20).
+    systemctl stop kubeos-firewall.service >/dev/null 2>&1 || true
+    systemctl reset-failed kubeos-firewall.service >/dev/null 2>&1 || true
+    systemctl start kubeos-firewall.service >/dev/null 2>&1 || true
+    if systemctl is-active --quiet kubeos-firewall.service; then
+        echo "KubeOS firewall: INPUT default-deny is in effect; FORWARD untouched."
+        echo "                 check it with: kubeos-firewall status"
+        echo "                 undo it with:  kubeos-firewall revert   (or: kubeos-firewall off)"
+    else
+        echo "KubeOS firewall: the ruleset is NOT in effect - run 'kubeos-firewall apply' and read the error." >&2
+    fi
+fi
+exit 0

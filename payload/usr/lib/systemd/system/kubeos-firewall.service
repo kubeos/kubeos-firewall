@@ -1,0 +1,32 @@
+# KubeOS: put the host firewall in effect at boot, and again on every package upgrade.
+#
+# WHY A UNIT AND NOT A CONFFILE: nftables rules are kernel state, not files. Nothing applies a
+# saved ruleset unless something runs, and a ruleset that is on disk but not in the kernel is the
+# exact failure this project keeps finding (a timer that was never started, a watchdog setting
+# that needed a re-exec, a release that was shipped but never unpacked). dpkg starts this unit
+# again whenever the package is upgraded, which is what makes a fixed rule actually reach a node.
+#
+# WHY After=network-online: the ruleset is rendered with this machine's own subnet, which is only
+# knowable once an address exists. The cost is a few seconds of boot without filtering; the
+# alternative is a firewall that silently covers only the pod range.
+[Unit]
+Description=KubeOS host firewall (INPUT default-deny, FORWARD untouched)
+Documentation=https://kubeos.in/docs.html
+Wants=network-online.target
+After=network-online.target
+Before=kubelet.service kubeos-dashboard.service kubeos-console.service
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# No --no-watch here on purpose: the script skips the revert during early boot by itself, and
+# keeps it for an upgrade, where somebody is logged in to confirm the new ruleset.
+ExecStart=/usr/bin/kubeos-firewall apply --quiet
+ExecReload=/usr/bin/kubeos-firewall apply
+# A firewall that fails to load must not stop the machine from booting into a usable state: the
+# script has already validated the ruleset and fails open, so a failure here is a warning.
+SuccessExitStatus=0
+
+[Install]
+WantedBy=multi-user.target

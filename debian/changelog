@@ -1,0 +1,99 @@
+kubeos-firewall (0.1.0-8) trixie; urgency=medium
+
+  * The auto-revert was killing itself. When the timer fired, the revert ran as one of the
+    transient units under the revert prefix, and `disarm_revert` stopped every unit matching that
+    prefix - itself included - so the script died before restoring anything: the bad ruleset
+    stayed in the kernel, the timer disappeared, and `list-timers` was empty, which looks exactly
+    like a successful rollback (measured on the node 2026-11-20 with a deliberately bad ruleset:
+    the dashboard rule 8888 was still in the chain 15 minutes after the revert was due). Disarming
+    now stops TIMERS only, and the restore happens before it is called.
+
+ -- KubeOS <mail@kubeos.in>  Sat, 21 Nov 2026 00:25:00 +0530
+
+kubeos-firewall (0.1.0-7) trixie; urgency=medium
+
+  * The confirm-or-revert timer no longer collides with itself. A transient unit cannot be
+    recreated while it is loaded, so the second apply in a session failed to arm the revert and
+    only printed a warning ("Unit kubeos-firewall-revert.timer was already loaded"), which meant
+    the safety net was silently absent on every apply after the first until the unit was
+    collected. Each arm now gets a unique name under a fixed prefix, and disarming stops whatever
+    matches that prefix.
+
+ -- KubeOS <mail@kubeos.in>  Sat, 21 Nov 2026 00:10:00 +0530
+
+kubeos-firewall (0.1.0-6) trixie; urgency=medium
+
+  * Every apply now REPLACES the ruleset instead of adding to it. `nft -f` adds rules to an
+    existing chain, so the second apply left the first version's rules in place underneath the new
+    ones and the looser rule won - measured on the node 2026-11-20: after upgrading to 0.1.0-5 the
+    chain contained both `dport { 53, 2379-2380, 6443, 10250, 10256, 10443 }` and the tighter
+    `dport { 53, 6443, 10250, 10256 }`, and etcd was still reachable from the LAN. The file starts
+    with `add table inet kubeos` + `delete table inet kubeos` (silent-if-missing, then remove), so
+    a load is authoritative; only our own table is ever removed, never kube-proxy's.
+
+ -- KubeOS <mail@kubeos.in>  Fri, 20 Nov 2026 23:55:00 +0530
+
+kubeos-firewall (0.1.0-5) trixie; urgency=medium
+
+  * etcd (2379/2380) and the metrics API (10443) are loopback-only, not "the cluster network".
+    On a single-node install the cluster network IS the office LAN, so the first ruleset still
+    let a laptop in the same subnet reach etcd's client port and the metrics endpoint - measured
+    from the host two minutes after the firewall went in. Nothing off this machine needs either:
+    the API server uses both over loopback, and KubeOS runs one control plane per cluster.
+
+ -- KubeOS <mail@kubeos.in>  Fri, 20 Nov 2026 23:40:00 +0530
+
+kubeos-firewall (0.1.0-4) trixie; urgency=medium
+
+  * Two bugs that only a real machine finds. (1) The ruleset renderer writes to stdout and its
+    log line also went to stdout, so the ruleset file began with "kubeos-firewall: cluster
+    network: ..." and nft rejected the whole file - log() and warn() now write to stderr, because
+    a function that produces data must not have its output corrupted by progress messages.
+    (2) `counter comment "..." drop` is not valid nft syntax (the verdict comes first); it is
+    `counter drop comment "..."` now. Caught by `nft -c -f` before loading, which is exactly why
+    that check exists: the node was never half-filtered, the unit failed cleanly and the postinst
+    said so instead of pretending.
+
+ -- KubeOS <mail@kubeos.in>  Fri, 20 Nov 2026 23:25:00 +0530
+
+kubeos-firewall (0.1.0-3) trixie; urgency=medium
+
+  * `revert` restores the last ruleset KubeOS applied, not a dump of whatever the kernel happened
+    to hold: a rollback must never re-install a rule somebody inserted by hand.
+  * An apply compares the LIVE table with what it applied last, so an out-of-band `nft insert`
+    is repaired by the next apply instead of being reported as "already in effect".
+
+ -- KubeOS <mail@kubeos.in>  Fri, 20 Nov 2026 23:10:00 +0530
+
+kubeos-firewall (0.1.0-2) trixie; urgency=medium
+
+  * Re-apply the ruleset on an upgrade even though the unit is already "active": Type=oneshot
+    with RemainAfterExit=yes answers "active (exited)" after it has run, so a bare start is a
+    no-op and the new rules would stay on disk (the trap that made kubeos-dashboard change
+    nothing on upgrade). The postinst now stops, reset-fails and starts it.
+  * Applying an identical ruleset no longer overwrites the saved previous one, so `revert` still
+    restores the change it was meant to undo rather than the rules already in force.
+  * Document the one lintian tag this package cannot avoid: /etc/kubeos/firewall.nft is replaced
+    on upgrade by decision D5 (exactly one conffile in the distribution).
+
+ -- KubeOS <mail@kubeos.in>  Fri, 20 Nov 2026 22:55:00 +0530
+
+kubeos-firewall (0.1.0-1) trixie; urgency=medium
+
+  * First release: an INPUT-only default-deny firewall as a package, so a node that is exposed
+    on a network stops answering on ports nobody meant to publish. Measured on a KubeOS node on
+    2026-11-20 with no firewall at all: rpcbind on tcp+udp 111, CoreDNS health and metrics on
+    *:8080 and *:8181, etcd's client API on the node's LAN address. FORWARD is deliberately not
+    touched - it carries pod-to-pod and pod-to-internet traffic, and a wrong rule there breaks
+    the cluster while every page still loads.
+  * The ruleset is a template rendered per machine (its own subnet, the pod range, the ports that
+    are meant to be open), validated with `nft -c -f` before it is loaded, and applied atomically
+    so a typo cannot leave the node half-filtered.
+  * An apply arms a 120-second revert that restores the previous ruleset unless the administrator
+    confirms it, because a node administered over SSH must not be able to lock itself out. The
+    boot apply deliberately skips that (nobody is there), so an unattended reboot comes up
+    protected rather than open.
+  * `kubeos-firewall status` prints the chain the kernel is executing and how many packets the
+    drop rule has seen, so "is it really filtering?" is a question with an answer.
+
+ -- KubeOS <mail@kubeos.in>  Fri, 20 Nov 2026 22:40:00 +0530
