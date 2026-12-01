@@ -71,11 +71,18 @@ table inet kubeos {
         ip saddr @cluster_nets tcp dport { @@API_PORT@@, @@KUBELET_PORT@@, @@PROXY_PORT@@, @@DNS_PORT@@ } accept
         ip saddr @cluster_nets udp dport @@DNS_PORT@@ accept
 
-        # The two surfaces meant for people. Allowing them from anywhere is the product decision:
-        # a node is administered from the office LAN, not from a jump host, and the dashboard
-        # carries its own login. Restrict them here if that is not what you want.
-        tcp dport @@SSH_PORT@@ accept
-        tcp dport { @@DASHBOARD_PORT@@, @@CONSOLE_PORT@@ } accept
+        # The two surfaces meant for people. Only this node's own LAN may reach them: a node is
+        # administered from the office LAN, not from the internet, and the dashboard carries the
+        # only human credential (the root password) while the console is a root PTY. The pod
+        # range is deliberately NOT included - a pod has no business opening either port - and
+        # the cluster ports above stay on @cluster_nets so a joined node keeps working.
+        #
+        # The NodePort range below would otherwise accept 30443/30444 from anywhere (they sit
+        # inside 30000-32767), so non-LAN traffic to those two ports is dropped first. Other
+        # NodePort Services keep the documented "published to the network" behaviour.
+        ip saddr @@CLUSTER_NET@@ tcp dport @@SSH_PORT@@ accept
+        ip saddr @@CLUSTER_NET@@ tcp dport { @@DASHBOARD_PORT@@, @@CONSOLE_PORT@@ } accept
+        ip saddr != @@CLUSTER_NET@@ tcp dport { @@DASHBOARD_PORT@@, @@CONSOLE_PORT@@ } drop
 
         # NodePort Services are, by definition, published to the network. ClusterIP traffic never
         # reaches this chain (it is DNATed to a pod and crosses FORWARD).

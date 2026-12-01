@@ -1,3 +1,17 @@
+kubeos-firewall (0.1.0-10) trixie; urgency=medium
+
+  * The dashboard (30443), the host console (30444) and SSH (22) are no longer
+    open to any source. They are restricted to this node's own LAN
+    (@@CLUSTER_NET@@), which is also the network every joined node is on, so a
+    multi-node cluster keeps working; the cluster ports (53/6443/10250/10256)
+    stay on @cluster_nets (LAN + pod range) and are unchanged. The NodePort
+    range would otherwise accept 30443/30444 from anywhere, so non-LAN traffic
+    to those two ports is dropped before it. Other NodePort Services keep the
+    documented "published to the network" behaviour. The pod range is
+    deliberately not allowed to reach the dashboard or the root console.
+
+ -- KubeOS <mail@kubeos.in>  Tue, 01 Dec 2026 20:45:00 +0530
+
 kubeos-firewall (0.1.0-9) trixie; urgency=medium
 
   * Relicensed to AGPL-3.0: this package's own code is now under the GNU Affero
