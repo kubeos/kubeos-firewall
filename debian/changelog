@@ -1,3 +1,19 @@
+kubeos-firewall (0.1.0-11) trixie; urgency=medium
+
+  * Fixes from the 2026-12-08 audit.
+    - A package upgrade now confirms the new ruleset. The unit's apply arms a
+      120 s auto-revert (a lockout safety for a manual apply); without the
+      confirm, an upgrade silently restored the previous ruleset two minutes
+      later, so a security fix never took effect until the next reboot.
+    - Pod interfaces (cni*/cali*/tunl0/vxlan.calico) are accepted only for the
+      cluster ports (DNS, API, kubelet, kube-proxy, metrics), not for every
+      port. A pod could reach SSH, the dashboard and the console before.
+    - The NodePort range is accepted from @cluster_nets only, not from any
+      source, and IPv6 NodePorts are dropped explicitly. The 30443/30444 drop
+      is also applied to IPv6.
+
+ -- KubeOS <mail@kubeos.in>  Mon, 08 Dec 2026 22:20:00 +0530
+
 kubeos-firewall (0.1.0-10) trixie; urgency=medium
 
   * The dashboard (30443), the host console (30444) and SSH (22) are no longer

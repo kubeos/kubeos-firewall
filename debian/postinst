@@ -29,6 +29,12 @@ if [ -d /run/systemd/system ]; then
     systemctl reset-failed kubeos-firewall.service >/dev/null 2>&1 || true
     systemctl start kubeos-firewall.service >/dev/null 2>&1 || true
     if systemctl is-active --quiet kubeos-firewall.service; then
+        # The unit's `apply --quiet` arms a 120 s auto-revert: that is a lockout safety for a
+        # MANUAL apply, where somebody is at the console to confirm. An upgrade is not that -
+        # without this confirm the new ruleset is silently replaced by the previous one two
+        # minutes later, so a security fix never takes effect until the next reboot
+        # (measured 2026-12-08 on a live node).
+        /usr/bin/kubeos-firewall confirm >/dev/null 2>&1 || true
         echo "KubeOS firewall: INPUT default-deny is in effect; FORWARD untouched."
         echo "                 check it with: kubeos-firewall status"
         echo "                 undo it with:  kubeos-firewall revert   (or: kubeos-firewall off)"
