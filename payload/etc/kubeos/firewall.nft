@@ -50,13 +50,17 @@ table inet kubeos {
         meta l4proto { icmp, ipv6-icmp } accept
 
         # Pods on this node reach the node's own services (CoreDNS on :53, metrics-server on
-        # :10443) through the bridge, which lands in INPUT. Without this the cluster resolves
-        # nothing the moment the policy turns on - and it is the interface that is matched, not
-        # a CIDR, so a re-join that changes the pod CIDR cannot break it.
-        iifname "cni*" accept
-        iifname "cali*" accept
-        iifname "tunl0" accept
-        iifname "vxlan.calico" accept
+        # :10443) through the bridge, which lands in INPUT. Only the CLUSTER ports are
+        # accepted: a pod has no business reaching SSH, the dashboard or the console, and the
+        # broad `iifname "cni*" accept` that used to be here let any workload open the
+        # dashboard login (measured 2026-12-08: 22/30443/6443/10250/8080 were all reachable
+        # from a pod's netns). The interface is matched, not a CIDR, so a re-join that changes
+        # the pod CIDR cannot break it. `cni*` is the only real interface: KubeOS's CNI is the
+        # bridge+host-local plugin on cni0 (written by node-setup), not Calico and not
+        # flanneld, so the cali*/tunl0/vxlan.calico rules that used to sit here were dead code
+        # and are gone.
+        iifname "cni*" tcp dport { @@DNS_PORT@@, @@API_PORT@@, @@KUBELET_PORT@@, @@PROXY_PORT@@, @@METRICS_PORT@@ } accept
+        iifname "cni*" udp dport @@DNS_PORT@@ accept
 
         # Cluster ports a PEER machine genuinely needs: 6443 API, 10250 kubelet, 10256 kube-proxy
         # health, 53 DNS (a pod on another node resolves through this node's CoreDNS).
@@ -83,10 +87,16 @@ table inet kubeos {
         ip saddr @@CLUSTER_NET@@ tcp dport @@SSH_PORT@@ accept
         ip saddr @@CLUSTER_NET@@ tcp dport { @@DASHBOARD_PORT@@, @@CONSOLE_PORT@@ } accept
         ip saddr != @@CLUSTER_NET@@ tcp dport { @@DASHBOARD_PORT@@, @@CONSOLE_PORT@@ } drop
+        # The rule above is IPv4-only; on an IPv6-enabled node the same ports would otherwise
+        # fall through to the NodePort accept below.
+        meta nfproto ipv6 tcp dport { @@DASHBOARD_PORT@@, @@CONSOLE_PORT@@ } drop
 
-        # NodePort Services are, by definition, published to the network. ClusterIP traffic never
+        # NodePort Services are published to the CLUSTER network (the LAN and the pod range),
+        # not to the internet: the old rule accepted the whole 30000-32767 range from any
+        # source, so any future NodePort Service was world-reachable. ClusterIP traffic never
         # reaches this chain (it is DNATed to a pod and crosses FORWARD).
-        tcp dport @@NODEPORT_RANGE@@ accept
+        ip saddr @cluster_nets tcp dport @@NODEPORT_RANGE@@ accept
+        meta nfproto ipv6 tcp dport @@NODEPORT_RANGE@@ drop
 
         # The comment goes AFTER the verdict: nft rejects `counter comment "..." drop`
         # ("unexpected drop, expecting newline or semicolon", measured 2026-11-20).
