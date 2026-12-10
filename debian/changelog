@@ -1,3 +1,12 @@
+kubeos-firewall (0.1.0-12) trixie; urgency=medium
+
+  * Drop the dead Calico interface rules (cali*, tunl0, vxlan.calico) from
+    firewall.nft. KubeOS's CNI is the bridge+host-local plugin on cni0
+    (written by node-setup), not Calico and not flanneld, so those rules
+    never matched anything; only the cni* rules are real.
+
+ -- KubeOS <mail@kubeos.in>  Wed, 10 Dec 2026 15:50:00 +0530
+
 kubeos-firewall (0.1.0-11) trixie; urgency=medium
 
   * Fixes from the 2026-12-08 audit.

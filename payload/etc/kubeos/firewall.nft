@@ -55,15 +55,12 @@ table inet kubeos {
         # broad `iifname "cni*" accept` that used to be here let any workload open the
         # dashboard login (measured 2026-12-08: 22/30443/6443/10250/8080 were all reachable
         # from a pod's netns). The interface is matched, not a CIDR, so a re-join that changes
-        # the pod CIDR cannot break it.
+        # the pod CIDR cannot break it. `cni*` is the only real interface: KubeOS's CNI is the
+        # bridge+host-local plugin on cni0 (written by node-setup), not Calico and not
+        # flanneld, so the cali*/tunl0/vxlan.calico rules that used to sit here were dead code
+        # and are gone.
         iifname "cni*" tcp dport { @@DNS_PORT@@, @@API_PORT@@, @@KUBELET_PORT@@, @@PROXY_PORT@@, @@METRICS_PORT@@ } accept
         iifname "cni*" udp dport @@DNS_PORT@@ accept
-        iifname "cali*" tcp dport { @@DNS_PORT@@, @@API_PORT@@, @@KUBELET_PORT@@, @@PROXY_PORT@@, @@METRICS_PORT@@ } accept
-        iifname "cali*" udp dport @@DNS_PORT@@ accept
-        iifname "tunl0" tcp dport { @@DNS_PORT@@, @@API_PORT@@, @@KUBELET_PORT@@, @@PROXY_PORT@@, @@METRICS_PORT@@ } accept
-        iifname "tunl0" udp dport @@DNS_PORT@@ accept
-        iifname "vxlan.calico" tcp dport { @@DNS_PORT@@, @@API_PORT@@, @@KUBELET_PORT@@, @@PROXY_PORT@@, @@METRICS_PORT@@ } accept
-        iifname "vxlan.calico" udp dport @@DNS_PORT@@ accept
 
         # Cluster ports a PEER machine genuinely needs: 6443 API, 10250 kubelet, 10256 kube-proxy
         # health, 53 DNS (a pod on another node resolves through this node's CoreDNS).
